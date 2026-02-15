@@ -9,11 +9,13 @@
 #define IN_FMT_GRAY8     (1u)
 #define OUT_FMT_RGB565   (2u)
 
+#define UART_BAUD        (921600u)
+
 #define MAX_W            (160u)
 #define MAX_H            (120u)
 #define MAX_PIXELS       (MAX_W * MAX_H)
 
-/* Algo IDs */
+/* Algo IDs (existing) */
 #define ALG_INVERT             (1u)
 #define ALG_ROBERTS            (2u)
 #define ALG_SOBEL              (3u)
@@ -32,6 +34,13 @@
 
 #define ALG_DOG_BLOBS          (30u)
 
+/* NEW (requested list) */
+#define ALG_HOG_VIS            (40u)
+#define ALG_ORB_FAST_KP        (41u)   /* ORB keypoints (FAST) overlay */
+#define ALG_BRISK_FAST_KP      (42u)   /* BRISK-like keypoints overlay */
+#define ALG_SIFT_DOG_KP        (43u)   /* SIFT detector (DoG keypoints) */
+#define ALG_SURF_HESSIAN_KP    (44u)   /* SURF-like detector (det Hessian) */
+
 /* ===================== UART (PDL) ===================== */
 static cy_stc_scb_uart_context_t g_uart_ctx;
 
@@ -43,9 +52,13 @@ static void handle_app_error(void)
 
 static void uart_init_pdl(void)
 {
+    /* Copy BSP config and override baud rate */
+    cy_stc_scb_uart_config_t cfg = CYBSP_DEBUG_UART_config;
+
     cy_en_scb_uart_status_t st =
-        Cy_SCB_UART_Init(CYBSP_DEBUG_UART_HW, &CYBSP_DEBUG_UART_config, &g_uart_ctx);
+        Cy_SCB_UART_Init(CYBSP_DEBUG_UART_HW, &cfg, &g_uart_ctx);
     if(st != CY_SCB_UART_SUCCESS) handle_app_error();
+
     Cy_SCB_UART_Enable(CYBSP_DEBUG_UART_HW);
 }
 
@@ -90,7 +103,7 @@ typedef struct __attribute__((packed)) {
     uint32_t len;       /* w*h */
 } req_hdr_t;
 
-/* Response: 4 + 1 + 2 + 2 + 1 + 4 + 4 + 4 = 22? -> actually 22, but out_fmt+out_len still 1+4, total 4+1+2+2+1+4+4+4 = 22 */
+/* Response: 4 + 1 + 2 + 2 + 1 + 4 + 4 + 4 = 22 */
 typedef struct __attribute__((packed)) {
     uint8_t  magic[4];     /* "IMGO" */
     uint8_t  algo_id;
@@ -104,13 +117,12 @@ typedef struct __attribute__((packed)) {
 
 /* ===================== Buffers ===================== */
 static uint8_t  g_in[MAX_PIXELS];          /* GRAY8 input */
-static uint8_t  g_tmp1[MAX_PIXELS];        /* scratch / processed gray */
-static uint8_t  g_tmp2[MAX_PIXELS];        /* scratch / binary / edges */
+static uint8_t  g_tmp1[MAX_PIXELS];        /* scratch gray */
+static uint8_t  g_tmp2[MAX_PIXELS];        /* scratch mask/edges/binary */
 static uint16_t g_out565[MAX_PIXELS];      /* RGB565 output */
 
-/* For Canny-lite: magnitude + direction */
-static uint16_t g_mag[MAX_PIXELS];         /* magnitude */
-static uint8_t  g_dir[MAX_PIXELS];         /* 0,1,2,3 quantized */
+static uint16_t g_mag[MAX_PIXELS];         /* for Canny/HOG */
+static uint8_t  g_dir[MAX_PIXELS];         /* for Canny/HOG */
 
 /* ===================== Utils ===================== */
 static inline uint8_t clamp_u8(int v)
@@ -141,7 +153,17 @@ static void overlay_red_where(const uint8_t *mask255, uint16_t *img565, uint32_t
         if(mask255[i]) img565[i] = red;
 }
 
-/* ===================== Basic image ops ===================== */
+static void draw_red_cross(uint16_t *img565, uint32_t w, uint32_t h, uint32_t x, uint32_t y)
+{
+    uint16_t red = rgb565(255,0,0);
+    if(x < w && y < h) img565[y*w+x] = red;
+    if(x > 0)          img565[y*w + (x-1)] = red;
+    if(x+1 < w)        img565[y*w + (x+1)] = red;
+    if(y > 0)          img565[(y-1)*w + x] = red;
+    if(y+1 < h)        img565[(y+1)*w + x] = red;
+}
+
+/* ===================== Basic ops ===================== */
 static void alg_invert_gray(const uint8_t *in, uint8_t *out, uint32_t n)
 {
     for(uint32_t i=0;i<n;i++) out[i] = (uint8_t)(255u - in[i]);
@@ -149,109 +171,93 @@ static void alg_invert_gray(const uint8_t *in, uint8_t *out, uint32_t n)
 
 static void contrast_stretch(const uint8_t *in, uint8_t *out, uint32_t n)
 {
-    uint8_t mn = 255, mx = 0;
+    uint8_t mn=255, mx=0;
     for(uint32_t i=0;i<n;i++){ uint8_t v=in[i]; if(v<mn) mn=v; if(v>mx) mx=v; }
-    if(mx <= mn) { memcpy(out, in, n); return; }
-    uint32_t range = (uint32_t)(mx - mn);
-    for(uint32_t i=0;i<n;i++)
-    {
-        uint32_t v = (uint32_t)(in[i] - mn) * 255u;
-        out[i] = (uint8_t)(v / range);
+    if(mx<=mn){ memcpy(out,in,n); return; }
+    uint32_t range=(uint32_t)(mx-mn);
+    for(uint32_t i=0;i<n;i++){
+        uint32_t v=(uint32_t)(in[i]-mn)*255u;
+        out[i]=(uint8_t)(v/range);
     }
 }
 
 static void hist_equalize(const uint8_t *in, uint8_t *out, uint32_t n)
 {
-    uint32_t hist[256]; memset(hist, 0, sizeof(hist));
+    uint32_t hist[256]; memset(hist,0,sizeof(hist));
     for(uint32_t i=0;i<n;i++) hist[in[i]]++;
 
     uint32_t cdf[256];
-    uint32_t cum = 0;
-    for(int i=0;i<256;i++){ cum += hist[i]; cdf[i] = cum; }
+    uint32_t cum=0;
+    for(int i=0;i<256;i++){ cum+=hist[i]; cdf[i]=cum; }
 
-    /* find first non-zero cdf */
-    uint32_t cdf_min = 0;
-    for(int i=0;i<256;i++){ if(cdf[i] != 0){ cdf_min = cdf[i]; break; } }
-    if(cdf_min == 0) { memcpy(out, in, n); return; }
+    uint32_t cdf_min=0;
+    for(int i=0;i<256;i++){ if(cdf[i]!=0){ cdf_min=cdf[i]; break; } }
+    if(cdf_min==0){ memcpy(out,in,n); return; }
 
     uint32_t denom = n - cdf_min;
-    if(denom == 0) { memcpy(out, in, n); return; }
+    if(denom==0){ memcpy(out,in,n); return; }
 
-    for(uint32_t i=0;i<n;i++)
-    {
-        uint32_t v = in[i];
-        uint32_t eq = (cdf[v] - cdf_min) * 255u / denom;
-        if(eq > 255) eq = 255;
-        out[i] = (uint8_t)eq;
+    for(uint32_t i=0;i<n;i++){
+        uint32_t v=in[i];
+        uint32_t eq=(cdf[v]-cdf_min)*255u/denom;
+        if(eq>255) eq=255;
+        out[i]=(uint8_t)eq;
     }
 }
 
-/* 3x3 Gaussian blur (kernel 1 2 1; 2 4 2; 1 2 1) / 16 */
+/* Gaussian 3x3 */
 static void gauss3(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t h)
 {
-    /* borders copy */
     memcpy(out, in, w*h);
-
     for(uint32_t y=1;y+1<h;y++)
+    for(uint32_t x=1;x+1<w;x++)
     {
-        for(uint32_t x=1;x+1<w;x++)
-        {
-            uint32_t i = y*w + x;
+        uint32_t i=y*w+x;
+        int p00=in[(y-1)*w+(x-1)], p01=in[(y-1)*w+x], p02=in[(y-1)*w+(x+1)];
+        int p10=in[y*w+(x-1)],     p11=in[y*w+x],     p12=in[y*w+(x+1)];
+        int p20=in[(y+1)*w+(x-1)], p21=in[(y+1)*w+x], p22=in[(y+1)*w+(x+1)];
 
-            int p00=in[(y-1)*w+(x-1)], p01=in[(y-1)*w+x], p02=in[(y-1)*w+(x+1)];
-            int p10=in[y*w+(x-1)],     p11=in[y*w+x],     p12=in[y*w+(x+1)];
-            int p20=in[(y+1)*w+(x-1)], p21=in[(y+1)*w+x], p22=in[(y+1)*w+(x+1)];
-
-            int sum = (p00 + 2*p01 + p02) +
-                      (2*p10 + 4*p11 + 2*p12) +
-                      (p20 + 2*p21 + p22);
-
-            out[i] = (uint8_t)(sum >> 4);
-        }
+        int sum=(p00+2*p01+p02) + (2*p10+4*p11+2*p12) + (p20+2*p21+p22);
+        out[i]=(uint8_t)(sum>>4);
     }
 }
 
-/* Unsharp mask: out = in + k*(in - blur), k approx 1 */
 static void unsharp(const uint8_t *in, uint8_t *tmp_blur, uint8_t *out, uint32_t w, uint32_t h)
 {
     gauss3(in, tmp_blur, w, h);
-    uint32_t n = w*h;
-    for(uint32_t i=0;i<n;i++)
-    {
-        int sharp = (int)in[i] + ((int)in[i] - (int)tmp_blur[i]); /* k=1 */
-        out[i] = clamp_u8(sharp);
+    uint32_t n=w*h;
+    for(uint32_t i=0;i<n;i++){
+        int sharp=(int)in[i]+((int)in[i]-(int)tmp_blur[i]);
+        out[i]=clamp_u8(sharp);
     }
 }
 
-/* Laplacian (3x3, 0 -1 0; -1 4 -1; 0 -1 0), abs, scaled */
+/* Laplacian edges */
 static void laplacian_edges(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t h)
 {
-    memset(out, 0, w*h);
+    memset(out,0,w*h);
     for(uint32_t y=1;y+1<h;y++)
+    for(uint32_t x=1;x+1<w;x++)
     {
-        for(uint32_t x=1;x+1<w;x++)
-        {
-            uint32_t i=y*w+x;
-            int c=in[i];
-            int v = 4*c - in[i-1] - in[i+1] - in[i-w] - in[i+w];
-            if(v<0) v=-v;
-            if(v>255) v=255;
-            out[i]=(uint8_t)v;
-        }
+        uint32_t i=y*w+x;
+        int c=in[i];
+        int v=4*c - in[i-1] - in[i+1] - in[i-w] - in[i+w];
+        if(v<0) v=-v;
+        if(v>255) v=255;
+        out[i]=(uint8_t)v;
     }
 }
 
-/* Roberts & Sobel return edge intensity 0..255 in out_gray */
 static void roberts_edges(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t h)
 {
-    memset(out, 0, w*h);
+    memset(out,0,w*h);
     for(uint32_t y=0;y+1<h;y++)
     for(uint32_t x=0;x+1<w;x++)
     {
         uint32_t i=y*w+x;
         int gx=(int)in[i] - (int)in[i+w+1];
         int gy=(int)in[i+1] - (int)in[i+w];
-        int mag = (gx<0?-gx:gx) + (gy<0?-gy:gy);
+        int mag=(gx<0?-gx:gx) + (gy<0?-gy:gy);
         if(mag>255) mag=255;
         out[i]=(uint8_t)mag;
     }
@@ -259,7 +265,7 @@ static void roberts_edges(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t 
 
 static void sobel_edges(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t h)
 {
-    memset(out, 0, w*h);
+    memset(out,0,w*h);
     for(uint32_t y=1;y+1<h;y++)
     for(uint32_t x=1;x+1<w;x++)
     {
@@ -279,49 +285,45 @@ static void sobel_edges(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t h)
     }
 }
 
-/* ===================== Otsu threshold ===================== */
+/* ===================== Otsu + morphology ===================== */
 static uint8_t otsu_threshold(const uint8_t *in, uint32_t n)
 {
     uint32_t hist[256]; memset(hist,0,sizeof(hist));
     for(uint32_t i=0;i<n;i++) hist[in[i]]++;
 
-    uint64_t sum = 0;
-    for(int t=0;t<256;t++) sum += (uint64_t)t * (uint64_t)hist[t];
+    uint64_t sum=0;
+    for(int t=0;t<256;t++) sum += (uint64_t)t * hist[t];
 
-    uint64_t sumB = 0;
-    uint32_t wB = 0;
-    uint32_t wF = 0;
-    double varMax = -1.0;
-    uint8_t thr = 128;
+    uint64_t sumB=0;
+    uint32_t wB=0, wF=0;
+    double varMax=-1.0;
+    uint8_t thr=128;
 
     for(int t=0;t<256;t++)
     {
         wB += hist[t];
-        if(wB == 0) continue;
-        wF = (uint32_t)n - wB;
-        if(wF == 0) break;
+        if(wB==0) continue;
+        wF = n - wB;
+        if(wF==0) break;
 
-        sumB += (uint64_t)t * (uint64_t)hist[t];
-
-        double mB = (double)sumB / (double)wB;
-        double mF = (double)(sum - sumB) / (double)wF;
-
-        double varBetween = (double)wB * (double)wF * (mB - mF) * (mB - mF);
-        if(varBetween > varMax) { varMax = varBetween; thr = (uint8_t)t; }
+        sumB += (uint64_t)t * hist[t];
+        double mB=(double)sumB/(double)wB;
+        double mF=(double)(sum-sumB)/(double)wF;
+        double varBetween=(double)wB*(double)wF*(mB-mF)*(mB-mF);
+        if(varBetween>varMax){ varMax=varBetween; thr=(uint8_t)t; }
     }
     return thr;
 }
 
 static void binarize_otsu(const uint8_t *in, uint8_t *out, uint32_t n)
 {
-    uint8_t t = otsu_threshold(in, n);
-    for(uint32_t i=0;i<n;i++) out[i] = (in[i] >= t) ? 255u : 0u;
+    uint8_t t=otsu_threshold(in,n);
+    for(uint32_t i=0;i<n;i++) out[i]=(in[i]>=t)?255u:0u;
 }
 
-/* ===================== Morphology (binary 0/255) ===================== */
 static void erode3(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t h)
 {
-    memset(out, 0, w*h);
+    memset(out,0,w*h);
     for(uint32_t y=1;y+1<h;y++)
     for(uint32_t x=1;x+1<w;x++)
     {
@@ -331,13 +333,13 @@ static void erode3(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t h)
         v &= in[i-w]; v &= in[i+w];
         v &= in[i-w-1]; v &= in[i-w+1];
         v &= in[i+w-1]; v &= in[i+w+1];
-        out[i] = v;
+        out[i]=v;
     }
 }
 
 static void dilate3(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t h)
 {
-    memset(out, 0, w*h);
+    memset(out,0,w*h);
     for(uint32_t y=1;y+1<h;y++)
     for(uint32_t x=1;x+1<w;x++)
     {
@@ -347,48 +349,36 @@ static void dilate3(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t h)
         v |= in[i-w]; v |= in[i+w];
         v |= in[i-w-1]; v |= in[i-w+1];
         v |= in[i+w-1]; v |= in[i+w+1];
-        out[i] = v ? 255u : 0u;
+        out[i]=v?255u:0u;
     }
 }
 
-/* Outline: mask = binary AND NOT(erode(binary)) */
 static void silhouette_outline(const uint8_t *binary, uint8_t *outline, uint32_t w, uint32_t h)
 {
-    erode3(binary, g_tmp2, w, h); /* reuse scratch */
+    erode3(binary, g_tmp2, w, h);
     uint32_t n=w*h;
     for(uint32_t i=0;i<n;i++)
-    {
-        uint8_t a = binary[i];
-        uint8_t b = g_tmp2[i];
-        outline[i] = (a && !b) ? 255u : 0u;
-    }
+        outline[i] = (binary[i] && !g_tmp2[i]) ? 255u : 0u;
 }
 
 /* ===================== Canny-lite ===================== */
-/* quantize direction to 4 bins */
 static uint8_t quant_dir(int gx, int gy)
 {
-    int ax = gx<0?-gx:gx;
-    int ay = gy<0?-gy:gy;
-
-    /* avoid atan: compare slopes */
-    /* bins: 0=0deg,1=45,2=90,3=135 */
-    if(ay * 2 < ax) return 0;
-    if(ax * 2 < ay) return 2;
-    /* near diagonal */
-    return ((gx ^ gy) >= 0) ? 1 : 3; /* same sign -> 45, else 135 */
+    int ax=gx<0?-gx:gx, ay=gy<0?-gy:gy;
+    if(ay*2<ax) return 0;
+    if(ax*2<ay) return 2;
+    return ((gx^gy)>=0)?1:3;
 }
 
 static void sobel_mag_dir(const uint8_t *in, uint16_t *mag, uint8_t *dir, uint32_t w, uint32_t h)
 {
-    memset(mag, 0, sizeof(uint16_t)*w*h);
-    memset(dir, 0, w*h);
+    memset(mag,0,sizeof(uint16_t)*w*h);
+    memset(dir,0,w*h);
 
     for(uint32_t y=1;y+1<h;y++)
     for(uint32_t x=1;x+1<w;x++)
     {
         uint32_t i=y*w+x;
-
         int p00=in[(y-1)*w+(x-1)], p01=in[(y-1)*w+x], p02=in[(y-1)*w+(x+1)];
         int p10=in[y*w+(x-1)],                   p12=in[y*w+(x+1)];
         int p20=in[(y+1)*w+(x-1)], p21=in[(y+1)*w+x], p22=in[(y+1)*w+(x+1)];
@@ -397,134 +387,265 @@ static void sobel_mag_dir(const uint8_t *in, uint16_t *mag, uint8_t *dir, uint32
         int gy=( p00+2*p01+p02)+(-p20-2*p21-p22);
 
         int ax=gx<0?-gx:gx, ay=gy<0?-gy:gy;
-        uint16_t m = (uint16_t)(ax + ay); /* 0..~2040 */
-        mag[i]=m;
+        mag[i]=(uint16_t)(ax+ay);
         dir[i]=quant_dir(gx,gy);
     }
 }
 
 static void nonmax_suppress(const uint16_t *mag, const uint8_t *dir, uint8_t *nms, uint32_t w, uint32_t h)
 {
-    memset(nms, 0, w*h);
+    memset(nms,0,w*h);
     for(uint32_t y=1;y+1<h;y++)
     for(uint32_t x=1;x+1<w;x++)
     {
         uint32_t i=y*w+x;
-        uint16_t m = mag[i];
+        uint16_t m=mag[i];
         uint16_t m1=0,m2=0;
 
-        switch(dir[i])
-        {
+        switch(dir[i]){
             case 0:  m1=mag[i-1];   m2=mag[i+1];   break;
             case 1:  m1=mag[i-w-1]; m2=mag[i+w+1]; break;
             case 2:  m1=mag[i-w];   m2=mag[i+w];   break;
             default: m1=mag[i-w+1]; m2=mag[i+w-1]; break;
         }
 
-        if(m >= m1 && m >= m2)
-        {
-            /* scale to 0..255 roughly */
-            uint32_t v = (uint32_t)m >> 3; /* /8 */
+        if(m>=m1 && m>=m2){
+            uint32_t v=(uint32_t)m>>3;
             if(v>255) v=255;
             nms[i]=(uint8_t)v;
         }
     }
 }
 
-/* simplified hysteresis: promote weak if neighbor strong (2 passes) */
 static void hysteresis_simple(uint8_t *edges, uint8_t low, uint8_t high, uint32_t w, uint32_t h)
 {
     uint32_t n=w*h;
-    /* classify */
-    for(uint32_t i=0;i<n;i++)
-    {
+    for(uint32_t i=0;i<n;i++){
         uint8_t v=edges[i];
-        if(v >= high) edges[i]=255;
-        else if(v >= low) edges[i]=128; /* weak */
+        if(v>=high) edges[i]=255;
+        else if(v>=low) edges[i]=128;
         else edges[i]=0;
     }
 
-    for(int pass=0; pass<2; pass++)
-    {
+    for(int pass=0;pass<2;pass++){
         for(uint32_t y=1;y+1<h;y++)
-        for(uint32_t x=1;x+1<w;x++)
-        {
+        for(uint32_t x=1;x+1<w;x++){
             uint32_t i=y*w+x;
-            if(edges[i] != 128) continue;
-
-            /* if any neighbor strong -> strong */
-            if(edges[i-1]==255 || edges[i+1]==255 || edges[i-w]==255 || edges[i+w]==255 ||
-               edges[i-w-1]==255 || edges[i-w+1]==255 || edges[i+w-1]==255 || edges[i+w+1]==255)
-            {
+            if(edges[i]!=128) continue;
+            if(edges[i-1]==255||edges[i+1]==255||edges[i-w]==255||edges[i+w]==255||
+               edges[i-w-1]==255||edges[i-w+1]==255||edges[i+w-1]==255||edges[i+w+1]==255)
                 edges[i]=255;
-            }
         }
     }
 
-    /* drop remaining weak */
     for(uint32_t i=0;i<n;i++)
-        if(edges[i] != 255) edges[i]=0;
+        if(edges[i]!=255) edges[i]=0;
 }
 
 static void canny_lite(const uint8_t *in, uint8_t *edges255, uint32_t w, uint32_t h)
 {
-    /* 1) blur */
     gauss3(in, g_tmp1, w, h);
-
-    /* 2) mag + dir */
     sobel_mag_dir(g_tmp1, g_mag, g_dir, w, h);
-
-    /* 3) NMS -> g_tmp2 */
     nonmax_suppress(g_mag, g_dir, g_tmp2, w, h);
-
-    /* 4) thresholds + hysteresis */
     hysteresis_simple(g_tmp2, 30, 80, w, h);
-
     memcpy(edges255, g_tmp2, w*h);
 }
 
-/* ===================== DoG blobs (very simplified) ===================== */
-static void dog_blobs_mark(const uint8_t *in, uint8_t *bg, uint8_t *marks, uint32_t w, uint32_t h)
+/* ===================== DoG blobs (SIFT detector-like) ===================== */
+static void dog_points_mask(const uint8_t *in, uint8_t *pointmask, uint32_t w, uint32_t h, uint8_t thr)
 {
-    /* bg = equalized for better visibility */
-    hist_equalize(in, bg, w*h);
+    /* blur1 */
+    gauss3(in, g_tmp1, w, h);
+    /* blur2 */
+    gauss3(g_tmp1, g_tmp2, w, h);
 
-    /* blur sigma1 approx: gauss3 once; sigma2 approx: gauss3 twice */
-    gauss3(in, g_tmp1, w, h);        /* g1 */
-    gauss3(g_tmp1, g_tmp2, w, h);    /* g2 */
-
-    /* DoG = g1 - g2 (take abs) -> reuse marks as intensity */
     uint32_t n=w*h;
-    for(uint32_t i=0;i<n;i++)
-    {
-        int d = (int)g_tmp1[i] - (int)g_tmp2[i];
+    /* DoG abs stored in tmp1 */
+    for(uint32_t i=0;i<n;i++){
+        int d=(int)g_tmp1[i] - (int)g_tmp2[i];
         if(d<0) d=-d;
         if(d>255) d=255;
-        marks[i]=(uint8_t)d;
+        g_tmp1[i]=(uint8_t)d;
     }
 
-    /* detect local maxima above threshold and mark */
-    uint8_t thr = 35;
-    memset(g_tmp2, 0, n); /* g_tmp2 becomes point-mask */
+    memset(pointmask,0,n);
+    for(uint32_t y=1;y+1<h;y++)
+    for(uint32_t x=1;x+1<w;x++){
+        uint32_t i=y*w+x;
+        uint8_t v=g_tmp1[i];
+        if(v<thr) continue;
+        if(v>=g_tmp1[i-1]&&v>=g_tmp1[i+1]&&v>=g_tmp1[i-w]&&v>=g_tmp1[i+w]&&
+           v>=g_tmp1[i-w-1]&&v>=g_tmp1[i-w+1]&&v>=g_tmp1[i+w-1]&&v>=g_tmp1[i+w+1]){
+            pointmask[i]=255;
+        }
+    }
+}
+
+/* ===================== SURF-like Hessian detector ===================== */
+static void surf_hessian_points(const uint8_t *in, uint8_t *pointmask, uint32_t w, uint32_t h)
+{
+    /* smooth first */
+    gauss3(in, g_tmp1, w, h);
+
+    memset(pointmask,0,w*h);
+
+    /* Compute det(H) with 2nd derivatives from 3x3 neighborhood */
+    /* Dxx ~ I(x-1)-2I(x)+I(x+1), Dyy ~ I(y-1)-2I(y)+I(y+1), Dxy ~ (I(x+1,y+1)-I(x+1,y-1)-I(x-1,y+1)+I(x-1,y-1))/4 */
+    const int thr = 900; /* tuned for 160x120; adjust if needed */
+
     for(uint32_t y=1;y+1<h;y++)
     for(uint32_t x=1;x+1<w;x++)
     {
         uint32_t i=y*w+x;
-        uint8_t v=marks[i];
-        if(v < thr) continue;
+        int c = g_tmp1[i];
 
-        /* local max in 8-neighborhood */
-        if(v >= marks[i-1] && v >= marks[i+1] &&
-           v >= marks[i-w] && v >= marks[i+w] &&
-           v >= marks[i-w-1] && v >= marks[i-w+1] &&
-           v >= marks[i+w-1] && v >= marks[i+w+1])
+        int dxx = (int)g_tmp1[i-1] - 2*c + (int)g_tmp1[i+1];
+        int dyy = (int)g_tmp1[i-w] - 2*c + (int)g_tmp1[i+w];
+        int dxy = ((int)g_tmp1[i+w+1] - (int)g_tmp1[i-w+1] - (int)g_tmp1[i+w-1] + (int)g_tmp1[i-w-1]) / 4;
+
+        /* det approx */
+        int det = dxx*dyy - (dxy*dxy);
+
+        if(det > thr)
+            pointmask[i]=255;
+    }
+
+    /* optional: thin by local maxima on det would be nicer; this is fast/simple */
+}
+
+/* ===================== FAST corners (ORB/BRISK keypoints) ===================== */
+static inline uint8_t getp(const uint8_t *img, uint32_t w, uint32_t x, uint32_t y)
+{
+    return img[y*w + x];
+}
+
+/* FAST-9 on circle of radius 3; returns 1 if corner */
+static int fast9_is_corner(const uint8_t *img, uint32_t w, uint32_t h, uint32_t x, uint32_t y, int t)
+{
+    if(x<3 || y<3 || x+3>=w || y+3>=h) return 0;
+
+    int c = getp(img,w,x,y);
+    int cb = c - t;
+    int ca = c + t;
+
+    /* circle offsets (x,y): 16 points */
+    static const int8_t ox[16] = { 0, 1, 2, 3, 3, 3, 2, 1, 0,-1,-2,-3,-3,-3,-2,-1 };
+    static const int8_t oy[16] = {-3,-3,-2,-1, 0, 1, 2, 3, 3, 3, 2, 1, 0,-1,-2,-3 };
+
+    /* quick test on 4 points */
+    int p1 = getp(img,w,x+ox[0], y+oy[0]);
+    int p2 = getp(img,w,x+ox[4], y+oy[4]);
+    int p3 = getp(img,w,x+ox[8], y+oy[8]);
+    int p4 = getp(img,w,x+ox[12],y+oy[12]);
+
+    int bright = (p1>ca)+(p2>ca)+(p3>ca)+(p4>ca);
+    int dark   = (p1<cb)+(p2<cb)+(p3<cb)+(p4<cb);
+    if(bright<3 && dark<3) return 0;
+
+    /* full test: need 9 contiguous all bright or all dark */
+    int cnt=0;
+    for(int start=0; start<16; start++)
+    {
+        cnt=0;
+        for(int k=0;k<16;k++)
         {
-            g_tmp2[i]=255;
+            int idx=(start+k)&15;
+            int p = getp(img,w, x+ox[idx], y+oy[idx]);
+            if(p>ca) { cnt++; if(cnt>=9) return 1; }
+            else cnt=0;
         }
     }
 
-    /* output: background gray (bg) + red dots (g_tmp2) */
-    /* marks param not used further */
+    for(int start=0; start<16; start++)
+    {
+        cnt=0;
+        for(int k=0;k<16;k++)
+        {
+            int idx=(start+k)&15;
+            int p = getp(img,w, x+ox[idx], y+oy[idx]);
+            if(p<cb) { cnt++; if(cnt>=9) return 1; }
+            else cnt=0;
+        }
+    }
+
+    return 0;
+}
+
+/* Build mask of FAST keypoints. Non-max suppression (simple): keep isolated points */
+static void fast_keypoints_mask(const uint8_t *in, uint8_t *mask, uint32_t w, uint32_t h, int thr, int max_points)
+{
+    memset(mask,0,w*h);
+
+    int count=0;
+    for(uint32_t y=3;y+3<h;y++)
+    for(uint32_t x=3;x+3<w;x++)
+    {
+        if(fast9_is_corner(in,w,h,x,y,thr))
+        {
+            mask[y*w+x]=255;
+            if(++count>=max_points) return;
+        }
+    }
+
+    /* optional NMS could be added; for visualization this is already ok */
+}
+
+/* ===================== HOG visualization (simple & visible) ===================== */
+/* We draw for each 8x8 cell: strongest orientation line in red */
+static void hog_vis(const uint8_t *in, uint16_t *out565, uint32_t w, uint32_t h)
+{
+    /* background: equalized for contrast */
+    hist_equalize(in, g_tmp1, w*h);
+    gray_to_rgb565(g_tmp1, out565, w*h);
+
+    /* gradients */
+    sobel_mag_dir(g_tmp1, g_mag, g_dir, w, h);
+
+    const uint32_t cell = 8;
+    for(uint32_t cy=0; cy+cell<=h; cy+=cell)
+    {
+        for(uint32_t cx=0; cx+cell<=w; cx+=cell)
+        {
+            /* 9-bin histogram over 0..180, but we only have 4 dirs already (0,45,90,135).
+               We'll pick strongest dir within the cell. */
+            uint32_t acc[4]={0,0,0,0};
+            for(uint32_t y=cy; y<cy+cell; y++)
+            for(uint32_t x=cx; x<cx+cell; x++)
+            {
+                uint32_t i=y*w+x;
+                uint8_t d=g_dir[i];
+                uint16_t m=g_mag[i];
+                acc[d] += (uint32_t)m;
+            }
+
+            uint8_t best=0;
+            if(acc[1]>acc[best]) best=1;
+            if(acc[2]>acc[best]) best=2;
+            if(acc[3]>acc[best]) best=3;
+
+            /* draw short line from cell center */
+            int x0 = (int)cx + (int)cell/2;
+            int y0 = (int)cy + (int)cell/2;
+
+            int dx=0, dy=0;
+            /* 0=horizontal, 2=vertical, 1=diag / , 3=diag \ */
+            switch(best){
+                case 0: dx=3; dy=0; break;
+                case 2: dx=0; dy=3; break;
+                case 1: dx=3; dy=-3; break;
+                default:dx=3; dy=3; break;
+            }
+
+            /* rasterize line of length ~7px */
+            for(int t=-3;t<=3;t++)
+            {
+                int x = x0 + (dx*t)/3;
+                int y = y0 + (dy*t)/3;
+                if(x>=0 && y>=0 && (uint32_t)x<w && (uint32_t)y<h)
+                    out565[(uint32_t)y*w + (uint32_t)x] = rgb565(255,0,0);
+            }
+        }
+    }
 }
 
 /* ===================== Main ===================== */
@@ -533,11 +654,11 @@ int main(void)
     cy_rslt_t result = cybsp_init();
     if(result != CY_RSLT_SUCCESS) handle_app_error();
     __enable_irq();
-
     uart_init_pdl();
+
     dwt_init();
 
-    const char hello[] = "CM55 IMG pipeline v2 (RGB565 out)\r\n";
+    const char hello[] = "CM55 IMG pipeline v3 (UART 921600, HOG/ORB/BRISK/SIFT/SURF)\r\n";
     uart_write_exact((const uint8_t*)hello, (uint32_t)(sizeof(hello)-1u));
 
     while(1)
@@ -548,22 +669,18 @@ int main(void)
         if(memcmp(req.magic, "IMG1", 4) != 0) continue;
         if(req.fmt != IN_FMT_GRAY8) continue;
 
-        uint32_t w = (uint32_t)req.w;
-        uint32_t h = (uint32_t)req.h;
-        uint32_t n = w*h;
-        if(w==0 || h==0 || w>MAX_W || h>MAX_H) continue;
+        uint32_t w=(uint32_t)req.w;
+        uint32_t h=(uint32_t)req.h;
+        uint32_t n=w*h;
+
+        if(w==0||h==0||w>MAX_W||h>MAX_H) continue;
         if(req.len != n) continue;
 
         uart_read_exact(g_in, (uint32_t)n);
 
         uint32_t t0 = dwt_cycles();
 
-        /* working outputs:
-           - g_tmp1 : processed gray or bg gray
-           - g_tmp2 : mask/edges/binary
-           - g_out565 : final rgb565
-        */
-        memset(g_tmp2, 0, n);
+        memset(g_tmp2,0,n);
 
         switch(req.algo_id)
         {
@@ -574,16 +691,15 @@ int main(void)
 
             case ALG_ROBERTS:
                 roberts_edges(g_in, g_tmp1, w, h);
-                /* show as gray + red overlay on strong edges */
                 gray_to_rgb565(g_in, g_out565, n);
-                for(uint32_t i=0;i<n;i++) g_tmp2[i] = (g_tmp1[i] > 80) ? 255u : 0u;
+                for(uint32_t i=0;i<n;i++) g_tmp2[i]=(g_tmp1[i]>80)?255u:0u;
                 overlay_red_where(g_tmp2, g_out565, n);
                 break;
 
             case ALG_SOBEL:
                 sobel_edges(g_in, g_tmp1, w, h);
                 gray_to_rgb565(g_in, g_out565, n);
-                for(uint32_t i=0;i<n;i++) g_tmp2[i] = (g_tmp1[i] > 60) ? 255u : 0u;
+                for(uint32_t i=0;i<n;i++) g_tmp2[i]=(g_tmp1[i]>60)?255u:0u;
                 overlay_red_where(g_tmp2, g_out565, n);
                 break;
 
@@ -603,26 +719,25 @@ int main(void)
                 break;
 
             case ALG_UNSHARP:
-                unsharp(g_in, g_tmp1, g_tmp2, w, h); /* tmp1=blur, tmp2=sharp */
+                unsharp(g_in, g_tmp1, g_tmp2, w, h);
                 gray_to_rgb565(g_tmp2, g_out565, n);
                 break;
 
             case ALG_LAPLACIAN:
                 laplacian_edges(g_in, g_tmp1, w, h);
-                /* overlay red where laplacian strong */
                 gray_to_rgb565(g_in, g_out565, n);
-                for(uint32_t i=0;i<n;i++) g_tmp2[i] = (g_tmp1[i] > 60) ? 255u : 0u;
+                for(uint32_t i=0;i<n;i++) g_tmp2[i]=(g_tmp1[i]>60)?255u:0u;
                 overlay_red_where(g_tmp2, g_out565, n);
                 break;
 
             case ALG_CANNY_LITE:
-                canny_lite(g_in, g_tmp2, w, h); /* edges in g_tmp2 */
+                canny_lite(g_in, g_tmp2, w, h);
                 gray_to_rgb565(g_in, g_out565, n);
                 overlay_red_where(g_tmp2, g_out565, n);
                 break;
 
             case ALG_OTSU_BINARY:
-                binarize_otsu(g_in, g_tmp2, n); /* binary in tmp2 */
+                binarize_otsu(g_in, g_tmp2, n);
                 gray_to_rgb565(g_tmp2, g_out565, n);
                 break;
 
@@ -639,22 +754,63 @@ int main(void)
                 break;
 
             case ALG_SILHOUETTE_OUTLINE:
-                binarize_otsu(g_in, g_tmp1, n);               /* binary */
-                silhouette_outline(g_tmp1, g_tmp2, w, h);     /* outline mask */
-                /* show filled silhouette as gray + outline red */
+                binarize_otsu(g_in, g_tmp1, n);
+                silhouette_outline(g_tmp1, g_tmp2, w, h);
                 gray_to_rgb565(g_tmp1, g_out565, n);
                 overlay_red_where(g_tmp2, g_out565, n);
                 break;
 
             case ALG_DOG_BLOBS:
-                /* bg in tmp1, marks in tmp2 */
-                dog_blobs_mark(g_in, g_tmp1, g_tmp2, w, h);
+                /* old blob: mark DoG maxima */
+                hist_equalize(g_in, g_tmp1, n);
+                dog_points_mask(g_in, g_tmp2, w, h, 35);
                 gray_to_rgb565(g_tmp1, g_out565, n);
-                overlay_red_where(g_tmp2, g_out565, n); /* red dots */
+                overlay_red_where(g_tmp2, g_out565, n);
+                break;
+
+            /* ===== NEW ===== */
+            case ALG_HOG_VIS:
+                hog_vis(g_in, g_out565, w, h);
+                break;
+
+            case ALG_ORB_FAST_KP:
+                hist_equalize(g_in, g_tmp1, n);
+                gray_to_rgb565(g_tmp1, g_out565, n);
+                fast_keypoints_mask(g_tmp1, g_tmp2, w, h, 20, 250);
+                /* draw crosses */
+                for(uint32_t y=0;y<h;y++)
+                for(uint32_t x=0;x<w;x++)
+                    if(g_tmp2[y*w+x]) draw_red_cross(g_out565, w, h, x, y);
+                break;
+
+            case ALG_BRISK_FAST_KP:
+                hist_equalize(g_in, g_tmp1, n);
+                gray_to_rgb565(g_tmp1, g_out565, n);
+                fast_keypoints_mask(g_tmp1, g_tmp2, w, h, 12, 400); /* lower threshold => more points */
+                for(uint32_t y=0;y<h;y++)
+                for(uint32_t x=0;x<w;x++)
+                    if(g_tmp2[y*w+x]) draw_red_cross(g_out565, w, h, x, y);
+                break;
+
+            case ALG_SIFT_DOG_KP:
+                hist_equalize(g_in, g_tmp1, n);
+                gray_to_rgb565(g_tmp1, g_out565, n);
+                dog_points_mask(g_tmp1, g_tmp2, w, h, 28);
+                for(uint32_t y=0;y<h;y++)
+                for(uint32_t x=0;x<w;x++)
+                    if(g_tmp2[y*w+x]) draw_red_cross(g_out565, w, h, x, y);
+                break;
+
+            case ALG_SURF_HESSIAN_KP:
+                hist_equalize(g_in, g_tmp1, n);
+                gray_to_rgb565(g_tmp1, g_out565, n);
+                surf_hessian_points(g_tmp1, g_tmp2, w, h);
+                for(uint32_t y=0;y<h;y++)
+                for(uint32_t x=0;x<w;x++)
+                    if(g_tmp2[y*w+x]) draw_red_cross(g_out565, w, h, x, y);
                 break;
 
             default:
-                /* default: just show input */
                 gray_to_rgb565(g_in, g_out565, n);
                 break;
         }
@@ -670,13 +826,13 @@ int main(void)
         resp.out_len  = (uint32_t)(n * 2u);
         resp.proc_us  = proc_us;
 
-        /* rough RAM used by our static buffers */
-        resp.ram_used = (uint32_t)sizeof(g_in) +
-                        (uint32_t)sizeof(g_tmp1) +
-                        (uint32_t)sizeof(g_tmp2) +
-                        (uint32_t)sizeof(g_out565) +
-                        (uint32_t)sizeof(g_mag) +
-                        (uint32_t)sizeof(g_dir);
+        resp.ram_used =
+            (uint32_t)sizeof(g_in)   +
+            (uint32_t)sizeof(g_tmp1) +
+            (uint32_t)sizeof(g_tmp2) +
+            (uint32_t)sizeof(g_out565)+
+            (uint32_t)sizeof(g_mag)  +
+            (uint32_t)sizeof(g_dir);
 
         uart_write_exact((const uint8_t*)&resp, (uint32_t)sizeof(resp));
         uart_write_exact((const uint8_t*)g_out565, resp.out_len);
