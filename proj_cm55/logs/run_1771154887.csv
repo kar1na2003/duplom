@@ -1,0 +1,15 @@
+file,algo,w,h,bytes_in,bytes_out,proc_us_mcu,ram_used_bytes,saved_to
+handcolor.jpg,invert,160,120,19200,38400,1347,153600,results\invert\handcolor_invert.png
+handcolor.jpg,roberts,160,120,19200,38400,3318,153600,results\roberts\handcolor_roberts.png
+handcolor.jpg,sobel,160,120,19200,38400,4417,153600,results\sobel\handcolor_sobel.png
+handcolor.jpg,contrast_stretch,160,120,19200,38400,2339,153600,results\contrast_stretch\handcolor_contrast_stretch.png
+handcolor.jpg,hist_equalize,160,120,19200,38400,2451,153600,results\hist_equalize\handcolor_hist_equalize.png
+handcolor.jpg,gauss_blur,160,120,19200,38400,3120,153600,results\gauss_blur\handcolor_gauss_blur.png
+handcolor.jpg,unsharp,160,120,19200,38400,3716,153600,results\unsharp\handcolor_unsharp.png
+handcolor.jpg,laplacian,160,120,19200,38400,3466,153600,results\laplacian\handcolor_laplacian.png
+handcolor.jpg,canny_lite,160,120,19200,38400,11422,153600,results\canny_lite\handcolor_canny_lite.png
+handcolor.jpg,otsu_binary,160,120,19200,38400,2036,153600,results\otsu_binary\handcolor_otsu_binary.png
+handcolor.jpg,erode,160,120,19200,38400,4138,153600,results\erode\handcolor_erode.png
+handcolor.jpg,dilate,160,120,19200,38400,4114,153600,results\dilate\handcolor_dilate.png
+handcolor.jpg,silhouette_outline,160,120,19200,38400,4922,153600,results\silhouette_outline\handcolor_silhouette_outline.png
+handcolor.jpg,dog_blobs,160,120,19200,38400,8243,153600,results\dog_blobs\handcolor_dog_blobs.png
