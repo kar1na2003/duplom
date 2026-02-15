@@ -1,4 +1,0 @@
-file,      algo,    w,   h,   bytes_in, proc_us_mcu,  ram_used_bytes,saved_to
-hand.jpeg, invert,  160, 120, 19200,    434,          38400,results\invert\hand_invert.png
-hand.jpeg, roberts, 160, 120, 19200,    1476,         38400,results\roberts\hand_roberts.png
-hand.jpeg, sobel,   160, 120, 19200,    2579,         38400,results\sobel\hand_sobel.png
