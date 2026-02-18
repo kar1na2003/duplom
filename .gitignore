@@ -26,7 +26,10 @@ build/
 Debug/
 Release/
 *_build/
-
+venv/
+env/
+in/
+results/
 # Ninja build artefacts
 .ninja_*
 

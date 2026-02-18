@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 
 # ======= налаштування =======
 OUT_DIR = Path("in")
-W, H = 160, 120  # як у твоєму MCU
+W, H = 800, 600  # як у твоєму MCU
 
 # Прямі CDN-лінки на оригінали (без Special:FilePath -> без 403)
 REMOTE_IMAGES = [
