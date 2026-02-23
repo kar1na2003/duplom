@@ -183,6 +183,24 @@ static void overlay_red_where(const uint8_t *mask255, uint16_t *img565, uint32_t
         if (mask255[i]) img565[i] = red;
 }
 
+static void clear_border_mask(uint8_t *mask, uint32_t w, uint32_t h, uint32_t margin)
+{
+    if (margin == 0) return;
+    if (margin * 2 >= w) margin = (w > 2) ? 1 : 0;
+    if (margin * 2 >= h) margin = (h > 2) ? 1 : 0;
+    /* top/bottom rows */
+    for (uint32_t y = 0; y < margin; y++)
+        memset(&mask[y * w], 0, w);
+    for (uint32_t y = (h > margin ? (h - margin) : 0); y < h; y++)
+        memset(&mask[y * w], 0, w);
+    /* left/right columns */
+    for (uint32_t y = margin; y + margin < h; y++) {
+        memset(&mask[y * w], 0, margin);
+        memset(&mask[y * w + (w - margin)], 0, margin);
+    }
+}
+
+
 static void draw_red_cross(uint16_t *img565, uint32_t w, uint32_t h, uint32_t x, uint32_t y)
 {
     uint16_t red = rgb565(255, 0, 0);
@@ -733,8 +751,8 @@ int main(void)
             }
 
             case ALG_OTSU_BINARY: {
-                uint8_t thr = otsu_threshold(g_in8, n);
-                m0 = thr;
+                uint8_t thr = (uint8_t)(req.p0 ? req.p0 : otsu_threshold(g_in8, n));
+m0 = thr;
                 uint32_t fg = 0;
                 binarize(g_in8, g_tmp2, n, thr, &fg);
                 m1 = fg; /* fg pixels */
@@ -743,8 +761,8 @@ int main(void)
             }
 
             case ALG_ERODE: {
-                uint8_t thr = otsu_threshold(g_in8, n);
-                uint32_t fg = 0;
+                uint8_t thr = (uint8_t)(req.p0 ? req.p0 : otsu_threshold(g_in8, n));
+uint32_t fg = 0;
                 binarize(g_in8, g_tmp1, n, thr, &fg);
                 m0 = thr; m1 = fg;
                 erode3(g_tmp1, g_tmp2, w, h);
@@ -753,8 +771,8 @@ int main(void)
             }
 
             case ALG_DILATE: {
-                uint8_t thr = otsu_threshold(g_in8, n);
-                uint32_t fg = 0;
+                uint8_t thr = (uint8_t)(req.p0 ? req.p0 : otsu_threshold(g_in8, n));
+uint32_t fg = 0;
                 binarize(g_in8, g_tmp1, n, thr, &fg);
                 m0 = thr; m1 = fg;
                 dilate3(g_tmp1, g_tmp2, w, h);
@@ -763,7 +781,7 @@ int main(void)
             }
 
             case ALG_SILHOUETTE_OUTLINE: {
-                uint8_t thr = otsu_threshold(g_in8, n);
+                uint8_t thr = (uint8_t)(req.p0 ? req.p0 : otsu_threshold(g_in8, n));
                 uint32_t fg = 0;
                 binarize(g_in8, g_tmp1, n, thr, &fg);
                 uint32_t per = 0, area = 0;
